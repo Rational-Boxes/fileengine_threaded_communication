@@ -27,6 +27,7 @@ Two consumers of the ``comment_chunks`` index:
 from __future__ import annotations
 
 from .ldap_auth import Identity
+from .usage_record import attribute
 
 
 class Searcher:
@@ -50,5 +51,6 @@ class Searcher:
         return out
 
     def retrieve(self, tenant: str, query: str, *, k: int = 8) -> list[dict]:
-        qv = self.embedder.embed_query(query)
+        with attribute(tenant=tenant, feature="query"):
+            qv = self.embedder.embed_query(query)
         return self.chunks.ann_search(tenant, qv, k)

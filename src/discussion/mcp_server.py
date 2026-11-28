@@ -172,6 +172,8 @@ def main_http() -> None:
     logging.basicConfig(level=logging.INFO)
     load_dotenv()
     config = Config()
+    from . import usage_record
+    usage_record.install(config)        # the MCP tools embed comments too (§5.3)
     app = build_http_app(config)
     port = config.http_port + 1  # discussion :8094 → MCP :8095
     log.info("discussion MCP (Streamable-HTTP) on %s:%s/mcp", config.http_host, port)
