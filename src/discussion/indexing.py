@@ -26,6 +26,7 @@ from __future__ import annotations
 import logging
 
 from .chunking import chunk_text
+from .usage_record import attribute
 
 log = logging.getLogger("discussion.indexing")
 
@@ -42,7 +43,9 @@ class Indexer:
         if not pieces:
             self.chunks.remove(tenant, comment_id)
             return 0
-        vectors = self.embedder.embed(pieces)
+        # Embedding a tenant's comment (AI usage record, §5.3).
+        with attribute(tenant=tenant, feature="comment_index"):
+            vectors = self.embedder.embed(pieces)
         items = list(zip(pieces, vectors))
         self.chunks.replace(tenant, comment_id, file_uid, thread_id, items)
         return len(items)

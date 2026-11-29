@@ -157,7 +157,9 @@ def build_app(config: Config | None = None, *, token_store: TokenStore | None = 
     # monitoring routes. Reports process and per-thread state so a stuck or
     # leaking service is visible to the same scraper that watches the core.
     from . import metrics as _fe_metrics
-    _fe_metrics.install(app, "discussion", [], {"version": str(__version__)})
+    from . import usage_record as _usage
+    _fe_metrics.install(app, "discussion", [_usage.metrics_collector],
+                        {"version": str(__version__)})
 
     return app
 
@@ -167,7 +169,12 @@ def create_app() -> FastAPI:
     ``uvicorn discussion.app:create_app --factory`` or the ``discussion`` script."""
     from .config import load_dotenv
     load_dotenv()
-    return build_app(Config())
+    config = Config()
+    # One row per embedding call in public.llm_usage (§5.3). Here, not in
+    # build_app, so tests stay hermetic; this process owns the retention pass.
+    from . import usage_record
+    usage_record.install(config, retention=True)
+    return build_app(config)
 
 
 def main() -> None:

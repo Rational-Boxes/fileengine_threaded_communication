@@ -30,6 +30,8 @@ import math
 import urllib.request
 from typing import List, Sequence
 
+from .usage_record import model_call
+
 log = logging.getLogger("discussion.embeddings")
 
 _OLLAMA_DEFAULT = "http://localhost:11434/v1"
@@ -65,14 +67,21 @@ class HashEmbedder:
 
 
 class HTTPEmbedder:
-    """OpenAI-compatible embeddings endpoint (Ollama ``/v1`` or OpenAI)."""
-    def __init__(self, base_url: str, model: str, api_key: str, dimension: int, timeout: float = 30.0):
+    """OpenAI-compatible embeddings endpoint (Ollama ``/v1`` or OpenAI).
+
+    Each request writes one AI usage record (PLAN_usage_accounting_api.md §5.3)
+    with the input tokens the endpoint reports in ``usage``."""
+    def __init__(self, base_url: str, model: str, api_key: str, dimension: int, timeout: float = 30.0,
+                 usage_provider: str = "", usage_hosting: str = "external"):
         self.base_url = base_url.rstrip("/")
         self.model = model
+        self.model_id = model                  # the exact model id sent, for the usage record
         self.api_key = api_key
         self.dimension = int(dimension)
         self.timeout = timeout
         self.provider = "http"
+        self.usage_provider = usage_provider or "openai-compatible"
+        self.usage_hosting = usage_hosting
 
     def embed(self, texts: Sequence[str]) -> List[List[float]]:
         if not texts:
@@ -82,8 +91,12 @@ class HTTPEmbedder:
         req.add_header("Content-Type", "application/json")
         if self.api_key:
             req.add_header("Authorization", "Bearer " + self.api_key)
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        with model_call(self, texts=texts) as call:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            usage = data.get("usage") or {}
+            if isinstance(usage, dict) and ("prompt_tokens" in usage or "total_tokens" in usage):
+                call.usage(usage.get("prompt_tokens") or usage.get("total_tokens") or 0, 0)
         return [row["embedding"] for row in data["data"]]
 
     def embed_query(self, text: str) -> List[float]:
@@ -99,4 +112,11 @@ def build_embedder(config):
     if not base_url:
         log.warning("embedding provider %s has no base_url — falling back to hash", provider)
         return HashEmbedder(dim)
-    return HTTPEmbedder(base_url, config.embedding_model, config.embedding_api_key, dim)
+    # Who bills for it and where it runs, for the usage record: configured, never
+    # guessed from the URL. Defaults: the provider kind, and "self" for Ollama.
+    hosting = (getattr(config, "embedding_hosting", "") or "").strip().lower()
+    if hosting not in ("self", "external"):
+        hosting = "self" if provider == "ollama" else "external"
+    return HTTPEmbedder(base_url, config.embedding_model, config.embedding_api_key, dim,
+                        usage_provider=getattr(config, "embedding_provider_name", "") or provider,
+                        usage_hosting=hosting)

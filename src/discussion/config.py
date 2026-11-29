@@ -170,6 +170,13 @@ class Config:
         self.embedding_model = _env("DISC_EMBEDDING_MODEL", "nomic-embed-text")
         self.embedding_base_url = _env("DISC_EMBEDDING_BASE_URL", "")
         self.embedding_api_key = _env("DISC_EMBEDDING_API_KEY", "")
+        # AI usage record (PLAN_usage_accounting_api.md §5.3): who bills for the
+        # embedding model and whether it is self-hosted. Empty = the provider kind,
+        # and "self" for ollama / "external" otherwise.
+        self.embedding_provider_name = _env("DISC_EMBEDDING_PROVIDER_NAME", "")
+        self.embedding_hosting = _env("DISC_EMBEDDING_HOSTING", "")
+        self.llm_usage_enabled = _bool("DISC_LLM_USAGE_ENABLED", True)
+        self.llm_usage_retention_months = _int("DISC_LLM_USAGE_RETENTION_MONTHS", 25)
 
         # --- Guardrails ---
         self.max_comment_chars = _int("DISC_MAX_COMMENT_CHARS", 10000)
