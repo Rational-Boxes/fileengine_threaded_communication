@@ -127,14 +127,33 @@ def test_search_requires_query(client):
     assert client.get("/search", headers=_auth("bob")).status_code == 422
 
 
+def _as_trusted_service(monkeypatch):
+    """No USER credential yields system_admin any more (S12); only a trusted
+    service identity can carry it, so stand one in at the identity seam."""
+    monkeypatch.setattr("discussion.deps.identity",
+                        lambda request: Identity(user="svc-csai", tenant="default",
+                                                 roles=["system_admin"], authenticated=True))
+
+
 def test_internal_retrieve_is_system_admin_only(client):
     # a normal user is rejected …
     assert client.post("/internal/retrieve", json={"query": "q"},
                        headers=_auth("bob")).status_code == 403
-    # … the admin (system_admin) is allowed.
-    r = client.post("/internal/retrieve", json={"query": "q", "k": 3}, headers=_auth("admin"))
+
+
+def test_a_tenant_administrator_is_not_system_admin_for_internal_retrieve(client):
+    """S12: `administrators` used to map to system_admin, so every tenant admin
+    signing in with Basic could call this unfiltered (no-ACL) retrieve."""
+    assert client.post("/internal/retrieve", json={"query": "q"},
+                       headers=_auth("admin")).status_code == 403
+
+
+def test_internal_retrieve_serves_a_trusted_service_identity(client, monkeypatch):
+    _as_trusted_service(monkeypatch)
+    r = client.post("/internal/retrieve", json={"query": "q", "k": 3}, headers=_auth("bob"))
     assert r.status_code == 200 and r.json()["candidates"][0]["text"] == "cand"
 
 
-def test_internal_retrieve_requires_query(client):
-    assert client.post("/internal/retrieve", json={}, headers=_auth("admin")).status_code == 422
+def test_internal_retrieve_requires_query(client, monkeypatch):
+    _as_trusted_service(monkeypatch)
+    assert client.post("/internal/retrieve", json={}, headers=_auth("bob")).status_code == 422

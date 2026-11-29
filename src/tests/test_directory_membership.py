@@ -147,4 +147,5 @@ def test_resolve_principal_still_serves_the_tenant_they_are_in(conn):
 
     assert got is not None and got.user == "carl"
     assert got.tenant == "default"
-    assert "system_admin" in got.roles      # administrators there, and only there
+    # administrators there, and only there -- a TENANT admin, never system_admin (S12)
+    assert "tenant_admin" in got.roles and "system_admin" not in got.roles

@@ -280,7 +280,9 @@ def _fake_auth(cfg, username, password, tenant=None):
     tenant = tenant or cfg.tenant
     if password != "pw" or username not in KNOWN:
         return Identity(user=username, tenant=tenant, authenticated=False)
-    roles = ["administrators", "system_admin"] if username == "admin" else ["users"]
+    # What roles_in_tenant yields for an `administrators` member: the group plus
+    # the core's tenant_admin -- never system_admin (S12).
+    roles = ["administrators", "tenant_admin"] if username == "admin" else ["users"]
     return Identity(user=username, roles=roles, tenant=tenant, authenticated=True)
 
 
