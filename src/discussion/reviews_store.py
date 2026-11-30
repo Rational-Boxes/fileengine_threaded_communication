@@ -124,8 +124,11 @@ class ReviewStore:
             return _rows(cur)
 
     def list_for(self, tenant: str, user: str, *, role: str = "both",
-                 status: Optional[str] = None) -> list[dict]:
-        """Reviews where ``user`` is the reviewer and/or the requester."""
+                 status: Optional[str] = None, limit: Optional[int] = None,
+                 finished_within_days: Optional[int] = None) -> list[dict]:
+        """Reviews where ``user`` is the reviewer and/or the requester, newest
+        first. With ``finished_within_days``, open reviews always and finished
+        ones only if they finished within that many days (F12)."""
         clauses = []
         if role in ("reviewer", "both"):
             clauses.append("reviewer = %(u)s")
@@ -136,7 +139,16 @@ class ReviewStore:
         if status:
             where += " AND status = %(s)s"
             params["s"] = status
+        if finished_within_days is not None:
+            where += (" AND (status IN ('requested', 'acknowledged')"
+                      " OR COALESCE(completed_at, acknowledged_at, created_at)"
+                      " > now() - make_interval(days => %(d)s))")
+            params["d"] = int(finished_within_days)
+        tail = ""
+        if limit:
+            tail = " LIMIT %(lim)s"
+            params["lim"] = int(limit)
         with self._conn(tenant, readonly=True) as conn, conn.cursor() as cur:
             cur.execute(f"SELECT {_COLS} FROM review_requests WHERE {where} "
-                        "ORDER BY created_at DESC", params)
+                        "ORDER BY created_at DESC" + tail, params)
             return _rows(cur)
