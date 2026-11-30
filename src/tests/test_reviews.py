@@ -57,14 +57,15 @@ class FakeReviewStore:
             r["completed_at"] = "t2"
         return dict(r)
 
-    def list_for(self, tenant, user, *, role="both", status=None):
+    def list_for(self, tenant, user, *, role="both", status=None, limit=None,
+                 finished_within_days=None):
         out = []
         for r in self.rows.values():
             hit = ((role in ("reviewer", "both") and r["reviewer"] == user) or
                    (role in ("requester", "both") and r["requester"] == user))
             if hit and (status is None or r["status"] == status):
                 out.append(dict(r))
-        return out
+        return out[:limit] if limit else out
 
     def list_for_file(self, tenant, file_uid, *, status=None):
         return [dict(r) for r in self.rows.values()
@@ -175,3 +176,73 @@ def test_list_reviews_by_role(make):
     assert len(as_reviewer) == 1
     # bob is not a reviewer on anything.
     assert c.client.get("/reviews?role=reviewer", headers=_auth("bob")).json()["reviews"] == []
+
+
+# ── F11: "Request changes" is not a rejection to the person who asked ─────────
+#
+# The UI's Request changes calls /reject with outcome "changes". The record and
+# the review.rejected event folder_actions listens for stay as they are; the
+# notification says what actually happened.
+
+def _raise(c):
+    return c.client.post("/files/f1/reviews", json={"reviewers": ["carol@x"]},
+                         headers=_auth("bob")).json()["reviews"][0]["id"]
+
+
+def test_request_changes_notifies_changes_requested(make):
+    c = make(reads=True)
+    rid = _raise(c)
+    r = c.client.post(f"/reviews/{rid}/reject", json={"outcome": "changes"}, headers=_auth("carol"))
+    assert r.status_code == 200
+    assert r.json()["status"] == "rejected" and r.json()["outcome"] == "changes"
+    assert "review_changes_requested" in c.notes.kinds_for("bob")
+    assert "review_rejected" not in c.notes.kinds_for("bob")
+    # The automation contract is unchanged.
+    assert "review.rejected" in c.events.types()
+
+
+def test_a_plain_rejection_still_notifies_rejected(make):
+    c = make(reads=True)
+    rid = _raise(c)
+    c.client.post(f"/reviews/{rid}/reject", headers=_auth("carol"))
+    assert "review_rejected" in c.notes.kinds_for("bob")
+
+
+def test_changes_requested_is_a_reviews_notification():
+    from discussion.notifications import KINDS, source_for
+    assert "review_changes_requested" in KINDS
+    assert source_for("review_changes_requested") == "reviews"
+
+
+# ── F12: "Requested by you" is bounded ────────────────────────────────────────
+
+def test_the_list_passes_its_bounds_to_the_store(make):
+    c = make(reads=True)
+    seen = {}
+    real = c.reviews.list_for
+
+    def spy(tenant, user, **kw):
+        seen.update(kw)
+        return real(tenant, user, role=kw.get("role", "both"), status=kw.get("status"))
+    c.reviews.list_for = spy
+    r = c.client.get("/reviews?role=requester", headers=_auth("bob"))
+    assert r.status_code == 200
+    assert seen["limit"] == 51 and seen["finished_within_days"] == 14   # one extra row: is there more?
+    assert r.json()["truncated"] is False
+    c.client.get("/reviews?role=requester&limit=5&finished_within_days=0", headers=_auth("bob"))
+    assert seen["limit"] == 6 and seen["finished_within_days"] == 0
+
+
+def test_more_rows_than_the_limit_says_truncated(make):
+    c = make(reads=True)
+    for _ in range(3):
+        _raise(c)
+    r = c.client.get("/reviews?role=requester&limit=2", headers=_auth("bob")).json()
+    assert len(r["reviews"]) == 2 and r["truncated"] is True
+
+
+def test_the_bounds_are_validated(make):
+    c = make(reads=True)
+    assert c.client.get("/reviews?limit=0", headers=_auth("bob")).status_code == 422
+    assert c.client.get("/reviews?limit=501", headers=_auth("bob")).status_code == 422
+    assert c.client.get("/reviews?finished_within_days=-1", headers=_auth("bob")).status_code == 422

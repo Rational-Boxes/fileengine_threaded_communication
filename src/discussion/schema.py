@@ -180,6 +180,7 @@ ALTER TABLE "{schema}".notifications DROP CONSTRAINT IF EXISTS notifications_kin
 ALTER TABLE "{schema}".notifications ADD CONSTRAINT notifications_kind_check
     CHECK (kind IN ('mention','reply','review_requested','review_acknowledged',
                     'review_completed','review_approved','review_rejected','thread_resolved',
+                    'review_changes_requested',
                     'share_drop_received','share_link_dead','share_otp_send_failed',
                     'share_first_redemption','share_link_locked',
                     'share_media_opened','share_media_completed','share_media_popular',

@@ -159,15 +159,25 @@ async def reject(review_id: str, request: Request, body: dict = Body(default={})
                  ident: Identity = Depends(identity)) -> dict:
     """Reviewer rejects — terminal (SPEC §4.2). Emits ``review.rejected``."""
     outcome = ((body or {}).get("outcome") or "").strip() or "rejected"
+    # "Request changes" is a rejection to the automations (review.rejected is
+    # what folder_actions listens for, unchanged), but not to the person who
+    # asked: their notification says changes were requested (F11).
+    kind = "review_changes_requested" if outcome == "changes" else "review_rejected"
     return await _transition(request, review_id, ident, status="rejected",
-                             kind="review_rejected", event="review.rejected", outcome=outcome)
+                             kind=kind, event="review.rejected", outcome=outcome)
 
 
 @router.get("/reviews")
 async def list_reviews(request: Request,
                        role: str = Query("both", pattern="^(requester|reviewer|both)$"),
                        status: str | None = Query(None, pattern="^(requested|acknowledged|completed|approved|rejected|declined)$"),
+                       limit: int = Query(50, ge=1, le=500),
+                       finished_within_days: int = Query(14, ge=0, le=3650),
                        ident: Identity = Depends(identity)) -> dict:
+    """Newest first. Open reviews always; finished ones only from the last
+    ``finished_within_days`` (0 = open only). "Requested by you" grew forever
+    without this (F12). ``truncated`` says there were more than ``limit``."""
     reviews = await run_in_threadpool(partial(
-        _s(request, "reviews").list_for, ident.tenant, ident.user, role=role, status=status))
-    return {"reviews": reviews}
+        _s(request, "reviews").list_for, ident.tenant, ident.user, role=role, status=status,
+        limit=limit + 1, finished_within_days=finished_within_days))
+    return {"reviews": reviews[:limit], "truncated": len(reviews) > limit}

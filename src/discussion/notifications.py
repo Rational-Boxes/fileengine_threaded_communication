@@ -32,6 +32,9 @@ from .db import connect_for_tenant
 # notifications vanish with no log line.
 KINDS = ("mention", "reply", "review_requested", "review_acknowledged",
          "review_completed", "review_approved", "review_rejected", "thread_resolved",
+         # A rejection whose outcome is "changes" (F11): the requester is told
+         # changes were requested, not that the review was rejected.
+         "review_changes_requested",
          # Share links (spec §10.6). The feed is one place a user looks; share
          # events join it rather than growing a parallel one.
          "share_drop_received", "share_link_dead", "share_otp_send_failed",
@@ -54,6 +57,7 @@ SOURCES = {
     "review_requested": "reviews", "review_acknowledged": "reviews",
     "review_completed": "reviews", "review_approved": "reviews",
     "review_rejected": "reviews",
+    "review_changes_requested": "reviews",
     "share_drop_received": "sharing", "share_link_dead": "sharing",
     "share_otp_send_failed": "sharing", "share_first_redemption": "sharing",
     "share_link_locked": "sharing",
