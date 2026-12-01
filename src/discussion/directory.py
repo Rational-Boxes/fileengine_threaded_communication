@@ -40,6 +40,7 @@ import logging
 from typing import Optional
 
 from ldap3 import Server, Connection, ALL, SUBTREE
+from ldap3.utils.conv import escape_filter_chars
 from ldap3.core.exceptions import LDAPException
 
 from .tenant_access import roles_in_tenant, tenant_role_base
@@ -74,7 +75,7 @@ class Directory:
             return None
         try:
             # Address by uid OR email — the author may type either (§5.1).
-            svc.search(cfg.ldap_user_base, f"(|(uid={identifier})(mail={identifier}))",
+            svc.search(cfg.ldap_user_base, f"(|(uid={escape_filter_chars(identifier)})(mail={escape_filter_chars(identifier)}))",
                        search_scope=SUBTREE, attributes=["uid", "cn", "mail"])
             if not svc.entries:
                 return None
@@ -136,7 +137,11 @@ class Directory:
             # The directory is shared by every tenant, so this matches people the
             # caller must never be shown. _roles_in_tenant below is the filter
             # that makes the result "members of THIS tenant" — see the docstring.
-            svc.search(cfg.ldap_user_base, f"(|(uid=*{q}*)(mail=*{q}*)(cn=*{q}*))",
+            # Escaped: the query is what someone typed, and unescaped it could
+            # add conditions (on any attribute, under the service bind) or
+            # wildcards to the filter.
+            e = escape_filter_chars(q)
+            svc.search(cfg.ldap_user_base, f"(|(uid=*{e}*)(mail=*{e}*)(cn=*{e}*))",
                        search_scope=SUBTREE, attributes=["uid", "cn", "mail"], size_limit=limit * 4)
             for entry in svc.entries[:limit]:
                 uid = str(entry.uid) if "uid" in entry else ""
