@@ -229,6 +229,12 @@ the `extract_tenant` fuzz oracle in `test_fuzz_inputs.py`.
 
 Mutants: D29 re-pointed; D31-D39 (consumer retry), D40-D47 (tenant rule).
 
+Results: offline (`DISC_PG_PORT=1 FILEENGINE_REDIS_PORT=1`) 461 passed, 8 skipped
+(the 7 live store suites and the live Redis consumer test); with the dev Postgres
+:5434 and Redis :6379 (`.env`): **469 passed, 0 skipped**. Fuzz at
+FUZZ_ITERATIONS=1000, seeds 1, 7 and 99: 27 passed each. Mutation harness:
+**47/47 killed**. No `fixverify*` key is left in the dev Redis (checked).
+
 ### Deploy notes (decisions 1 and 6)
 
 * New optional env keys: `DISC_MAX_HANDLE_ATTEMPTS` (5), `DISC_CLAIM_MIN_IDLE_MS`
