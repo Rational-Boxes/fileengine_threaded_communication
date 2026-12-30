@@ -22,9 +22,9 @@ extraction, Basic-auth decoding and the schema-name mapping. Every target mixes
 in deliberately out-of-range input (see fuzz_util). FUZZ_ITERATIONS bounds each
 loop (HTTP targets run a quarter of it), FUZZ_SEED seeds it; failures print both.
 
-Inputs the product is KNOWN to mishandle (wrong JSON types answered with a 500)
-are pinned in test_product_bugs_pinned.py and recognised here by
-``_known_500`` so the fuzz keeps measuring everything else.
+The classes the hardening pass found answered with a 500 (BUG-D1..D6, D8) are
+fixed on fix/hardening-findings, so no 500 is tolerated any more: ``_refusal``
+is an independent oracle for exactly which bodies must be refused (422).
 """
 from __future__ import annotations
 
@@ -65,51 +65,71 @@ def _walk(v):
             stack.extend(x)
 
 
-def _has_surrogate(v) -> bool:
-    return any(isinstance(x, str) and re.search("[\ud800-\udfff]", x) for x in _walk(v))
-
-
 def _has_nonfinite(v) -> bool:
     return any(isinstance(x, float) and (x != x or x in (float("inf"), float("-inf")))
                for x in _walk(v))
 
 
-def _depth(v) -> int:
-    best, stack = 0, [(v, 0)]          # iterative: the inputs are deeper than the C stack likes
+CFG = Config()
+_BAD_CHARS = re.compile("[\x00\ud800-\udfff]")
+
+
+def _container_depth(v) -> int:
+    """Nesting levels of dicts/lists, the top container counting as 1."""
+    best, stack = 0, [(v, 1)]
     while stack:
         x, d = stack.pop()
-        best = max(best, d)
         if isinstance(x, dict):
+            best = max(best, d)
             stack.extend((y, d + 1) for y in x.values())
         elif isinstance(x, (list, tuple)):
+            best = max(best, d)
             stack.extend((y, d + 1) for y in x)
     return best
 
 
-def _known_500(path: str, body) -> str | None:
-    """Name the pinned bug a 500 belongs to, or None when it is new."""
-    if _depth(body) > 200:
-        return "BUG-D8 deeply nested anchor/markup stored, then unserialisable"
-    if _has_nonfinite(body):
-        return "BUG-D6 NaN/Infinity anywhere in the request JSON"
-    if _has_surrogate(body):
-        return "BUG-D5 lone surrogate in a stored string"
+def _bad_text(v) -> bool:
+    return isinstance(v, str) and bool(_BAD_CHARS.search(v))
+
+
+def _bad_opaque(v) -> bool:
+    if not v:
+        return False
+    if _container_depth(v) > CFG.max_json_depth:
+        return True
+    if _has_nonfinite(v):
+        return True
+    if any(_bad_text(x) for x in _walk(v)):
+        return True
+    return len(json.dumps(v, ensure_ascii=False).encode("utf-8", "surrogatepass")) \
+        > CFG.max_anchor_bytes
+
+
+def _refusal(path: str, body) -> str | None:
+    """Why this POST must be a 422, or None when it must be a 201."""
     if not isinstance(body, dict):
-        return None
+        return "not an object"
+    threads = path.endswith("/threads")
     b = body.get("body")
-    if b is not None and not isinstance(b, str) and b not in ("", 0, False, [], {}):
-        return "BUG-D1 non-string body"
-    for k in ("title", "version"):
+    if b and not isinstance(b, str):
+        return "non-string body"
+    if not isinstance(b, str) or not b.strip() or len(b.strip()) > MAX:
+        return "blank or over-long body"
+    if _bad_text(b):
+        return "NUL / surrogate in body"
+    keys = ("title", "version") if threads else ("parent_comment_id", "viewpoint_ref")
+    for k in keys:
         v = body.get(k)
-        if path.endswith("/threads") and v and not isinstance(v, str):
-            return f"BUG-D2 non-string {k}"
+        if v and (not isinstance(v, str) or _bad_text(v)):
+            return f"bad {k}"
+    if not threads and body.get("parent_comment_id"):
+        return "parent not in this thread"
     m = body.get("mentions")
-    if m and (not isinstance(m, (list, tuple, str, dict))
-              or any(x and not isinstance(x, str) for x in (m if isinstance(m, (list, tuple)) else []))):
-        return "BUG-D3 mentions not a list of strings"
-    p = body.get("parent_comment_id")
-    if path.endswith("/comments") and p and not isinstance(p, str):
-        return "BUG-D4 non-string parent_comment_id"
+    if m:
+        return "mentions (malformed, or none resolvable here)"
+    for k in (("anchor", "markup") if threads else ("markup",)):
+        if _bad_opaque(body.get(k)):
+            return f"bad {k}"
     return None
 
 
@@ -153,10 +173,9 @@ def test_fuzz_thread_and_comment_bodies_never_500_and_respect_the_limit(make):
         msg = fz.where(salt, i, (path, body))
         resp = _raw(c.client, "POST", path, body)
         statuses[resp.status_code] = statuses.get(resp.status_code, 0) + 1
-        if resp.status_code == 500:
-            assert _known_500(path, body), f"new 500 {msg}"
-            continue
-        assert resp.status_code in (201, 422), f"{resp.status_code} {msg}"
+        why = _refusal(path, body)
+        assert resp.status_code == (422 if why else 201), f"{resp.status_code} ({why}) {msg}"
+        resp.json()                     # the 422 itself must be well-formed JSON
         text = body.get("body") if isinstance(body, dict) else None
         if resp.status_code == 201:
             got = resp.json()
@@ -166,10 +185,6 @@ def test_fuzz_thread_and_comment_bodies_never_500_and_respect_the_limit(make):
             if path.endswith("/threads"):
                 # The anchor is opaque but must round-trip exactly (falsy = none).
                 assert got["anchor"] == (body.get("anchor") or None), msg
-        else:
-            stripped = text.strip() if isinstance(text, str) else ""
-            assert (not stripped or len(stripped) > MAX or body.get("mentions")
-                    or body.get("parent_comment_id")), f"valid body refused {msg}"
     assert statuses.get(201) and statuses.get(422), statuses
 
 
@@ -186,10 +201,8 @@ def test_fuzz_edit_bodies_never_500(make):
                                   fz.long_string(r), "a\x00b"])}
         msg = fz.where(salt, i, body)
         resp = _raw(c.client, "PATCH", f"/comments/{cid}", body)
-        if resp.status_code == 500 and _known_500("/comments", body):
-            continue
         s = body["body"].strip()
-        if not s or len(s) > MAX:
+        if not s or len(s) > MAX or _bad_text(s):
             assert resp.status_code == 422, msg
         else:
             assert resp.status_code == 200 and resp.json()["body"] == s, msg
@@ -207,10 +220,11 @@ def test_fuzz_plaintext_projection_is_bounded_and_strips_markers():
         if k < 0.7:
             md = "".join(r.choice(tokens) for _ in range(r.randint(0, 80)))
         elif k < 0.85:
-            # Adversarial shapes at the API's own bound (max_comment_chars); the
-            # 100k versions of the bracket shapes take seconds each — BUG-D7.
-            md = r.choice(["[" * MAX, "![" * (MAX // 2), "`" * 100_001, "```" * 20_000,
-                           "[a](" * (MAX // 4), "*_" * 50_000, "#" * 100_000])
+            # Adversarial shapes, at 10x the API's own bound: the projection is
+            # linear since BUG-D7 (and the newline case found fixing it).
+            md = r.choice(["[" * 10 * MAX, "![" * (5 * MAX), "`" * 100_001, "```" * 20_000,
+                           "[a](" * (MAX * 10 // 4), "*_" * 50_000, "#" * 100_000,
+                           "\n" * 10 * MAX, " \n" * 5 * MAX, "\n-" * 5 * MAX])
         else:
             md = fz.nasty_value(r) if r.random() < 0.5 else fz.long_string(r)
             if not isinstance(md, str):
@@ -218,7 +232,7 @@ def test_fuzz_plaintext_projection_is_bounded_and_strips_markers():
         msg = fz.where(salt, i, md)
         t0 = time.monotonic()
         out = to_plaintext(md)
-        assert time.monotonic() - t0 < 2.0, f"slow projection {msg}"
+        assert time.monotonic() - t0 < 0.5, f"slow projection {msg}"
         assert isinstance(out, str) and len(out) <= len(md), msg
         assert "*" not in out and "_" not in out and "~~" not in out, msg
         assert out == out.strip(), msg

@@ -339,13 +339,27 @@ class RedisEventSource:
 
     @staticmethod
     def _parse(fields) -> dict:
-        raw = fields.get(b"payload") or fields.get("payload")
-        if isinstance(raw, bytes):
-            raw = raw.decode("utf-8")
-        try:
-            return json.loads(raw) if raw else {}
-        except ValueError:
+        """The decoded ``payload``, or ``{}`` for one that cannot be decoded.
+
+        Never raises (BUG-D9): this runs inside ``read()``, so a single
+        non-UTF-8 payload used to fail the whole read batch, leaving up to 64
+        events un-acked and never re-read. ``{}`` is a no-op for ``handle`` and
+        the entry is acked like any other. A trimmed entry (fields nil) and a
+        non-object payload are treated the same way."""
+        if not fields:
             return {}
+        raw = fields.get(b"payload") or fields.get("payload")
+        try:
+            if isinstance(raw, (bytes, bytearray)):
+                raw = raw.decode("utf-8")
+            event = json.loads(raw) if raw else {}
+        except (ValueError, TypeError, RecursionError):
+            log.warning("dropping an event whose payload is not UTF-8 JSON")
+            return {}
+        if not isinstance(event, dict):
+            log.warning("dropping an event whose payload is not a JSON object")
+            return {}
+        return event
 
     def read(self, count: int = 64, block_ms: int = 5000) -> List[Entry]:
         import redis

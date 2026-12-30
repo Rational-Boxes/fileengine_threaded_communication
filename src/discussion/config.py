@@ -180,6 +180,16 @@ class Config:
 
         # --- Guardrails ---
         self.max_comment_chars = _int("DISC_MAX_COMMENT_CHARS", 10000)
+        # anchor / markup are opaque JSON for the viewers, but they are stored
+        # and served back to every reader of the file, so they are bounded
+        # (BUG-D8): a ~300-deep markup was stored and then 500'd every later
+        # listing of that file's threads. 128 levels is far beyond any real
+        # anchor (a BCF viewpoint is ~6 deep) and well short of the ~300 where
+        # serving one failed; bytes are generous because a 3D anchor may carry an
+        # inline PNG snapshot (largest on dev 2026-12-30: ~50 KB).
+        self.max_json_depth = _int("DISC_MAX_JSON_DEPTH", 128)
+        self.max_anchor_bytes = _int("DISC_MAX_ANCHOR_BYTES", 8 * 1024 * 1024)
+        self.max_redaction_reason_chars = _int("DISC_MAX_REDACTION_REASON_CHARS", 1000)
         self.max_results = _int("DISC_MAX_RESULTS", 100)
 
         # --- Real-time (§10h) + presence, live channel (M4) ---

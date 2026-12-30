@@ -27,11 +27,19 @@ import re
 
 _FENCE = re.compile(r"```.*?```", re.DOTALL)          # fenced code blocks
 _INLINE_CODE = re.compile(r"`([^`]*)`")
-_IMAGE = re.compile(r"!\[[^\]]*\]\([^)]*\)")            # drop images entirely
-_LINK = re.compile(r"\[([^\]]*)\]\([^)]*\)")           # [text](url) -> text
+# Linear by construction (BUG-D7): the bracket text may not contain "[" and the
+# url may not contain "[", so a failed match attempt stops at the next "[" (the
+# next candidate start) instead of rescanning to the end of the comment. With
+# "[^\]]*" a comment of 10,000 "[" cost 0.3 s on the event loop. The projection
+# differs only where a "[" sits inside link text or a url ("[a [b](u)" now
+# indexes as "[a b", not "a [b"), which search does not care about.
+_IMAGE = re.compile(r"!\[[^\[\]]*\]\([^)\[]*\)")        # drop images entirely
+_LINK = re.compile(r"\[([^\[\]]*)\]\([^)\[]*\)")       # [text](url) -> text
 _HEADING = re.compile(r"^\s{0,3}#{1,6}\s*", re.MULTILINE)
 _BLOCKQUOTE = re.compile(r"^\s{0,3}>\s?", re.MULTILINE)
-_LIST_MARKER = re.compile(r"^\s*(?:[-*+]|\d+\.)\s+", re.MULTILINE)
+# "[ \t]*", not "\s*": "\s" crosses newlines, so every line start rescanned all
+# the blank lines after it (10,000 newlines cost 1.6 s). Found fixing BUG-D7.
+_LIST_MARKER = re.compile(r"^[ \t]*(?:[-*+]|\d+\.)[ \t]+", re.MULTILINE)
 _EMPHASIS = re.compile(r"(\*\*|__|\*|_|~~)")            # bold/italic/strike markers
 _WS = re.compile(r"[ \t]+")
 _BLANK = re.compile(r"\n{3,}")

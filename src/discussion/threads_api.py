@@ -36,7 +36,7 @@ from functools import partial
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 
-from . import audit
+from . import audit, validation
 from .deps import identity, require_tenant_admin
 from .ldap_auth import Identity
 from .markdown_text import to_plaintext
@@ -57,13 +57,25 @@ async def _require(request: Request, ident: Identity, file_uid: str, perm: str) 
 
 
 def _clean_body(request: Request, raw) -> str:
-    body = (raw or "").strip()
+    body = validation.text(raw, "comment body")
     if not body:
         raise HTTPException(status_code=422, detail="comment body is required")
     limit = request.app.state.config.max_comment_chars
     if len(body) > limit:
         raise HTTPException(status_code=422, detail=f"comment exceeds {limit} characters")
     return body
+
+
+def _opaque(request: Request, body: dict, field: str):
+    """``anchor`` / ``markup``: opaque to the service, but bounded (BUG-D6/D8)."""
+    cfg = request.app.state.config
+    return validation.opaque_json((body or {}).get(field) or None, field,
+                                  max_depth=cfg.max_json_depth,
+                                  max_bytes=cfg.max_anchor_bytes)
+
+
+def _mentions(body: dict) -> list:
+    return validation.string_list((body or {}).get("mentions") or None, "mentions")
 
 
 async def _notify(request: Request, tenant: str, users, *, kind: str, file_uid: str,
@@ -154,17 +166,16 @@ async def open_thread(file_uid: str, request: Request, body: dict = Body(...),
                       ident: Identity = Depends(identity)) -> dict:
     await _require(request, ident, file_uid, "r")
     text = _clean_body(request, (body or {}).get("body"))
-    version = ((body or {}).get("version") or "").strip()
-    title = ((body or {}).get("title") or "").strip()
+    version = validation.text((body or {}).get("version"), "version")
+    title = validation.text((body or {}).get("title"), "title")
     # V2 (§5.4): optional viewpoint/region anchor. None = today's file-level comment.
     # The core stays unaware; the frontend viewer for anchor.kind renders/restores it.
-    anchor = (body or {}).get("anchor") or None
+    anchor = _opaque(request, body, "anchor")
     # Phase 7.1: optional per-comment marked-up-copy pointer on the opening comment.
     # Opaque to the service; the frontend PDF viewer interprets it. None = no markup.
-    markup = (body or {}).get("markup") or None
+    markup = _opaque(request, body, "markup")
     # Validate the opening comment's mentions *before* creating the thread (§5.1).
-    valid = await _validate_mentions(request, file_uid, (body or {}).get("mentions") or [],
-                                     ident.tenant)
+    valid = await _validate_mentions(request, file_uid, _mentions(body), ident.tenant)
 
     thread = await run_in_threadpool(partial(
         _s(request, "store").create_thread, ident.tenant, file_uid=file_uid, version=version,
@@ -240,7 +251,8 @@ async def set_thread_status(thread_id: str, request: Request, body: dict = Body(
     thread = await run_in_threadpool(partial(
         store.set_thread_status, ident.tenant, thread_id, status=status,
         resolved_by=ident.user if resolving else None,
-        resolved_version=((body or {}).get("resolved_version") or None) if resolving else None))
+        resolved_version=(validation.text((body or {}).get("resolved_version"),
+                                          "resolved_version") or None) if resolving else None))
     if thread is None:
         raise HTTPException(status_code=404, detail="thread not found")
 
@@ -269,7 +281,8 @@ async def add_comment(thread_id: str, request: Request, body: dict = Body(...),
     text = _clean_body(request, (body or {}).get("body"))
 
     # Nested reply (§4/#14): the parent must belong to this thread.
-    parent_id = (body or {}).get("parent_comment_id") or None
+    parent_id = validation.text((body or {}).get("parent_comment_id"),
+                                "parent_comment_id") or None
     if parent_id:
         parent_thread = await run_in_threadpool(store.comment_parent_thread, ident.tenant, parent_id)
         if parent_thread != thread_id:
@@ -277,15 +290,14 @@ async def add_comment(thread_id: str, request: Request, body: dict = Body(...),
 
     # V2 (§5.4): optionally pin this comment to one of the topic's viewpoints (BCF
     # semantics). Opaque to the store; None = an ordinary, unpinned comment.
-    viewpoint_ref = (body or {}).get("viewpoint_ref") or None
+    viewpoint_ref = validation.text((body or {}).get("viewpoint_ref"), "viewpoint_ref") or None
 
     # Phase 7.1: optional per-comment marked-up-copy pointer (applies to replies too).
-    markup = (body or {}).get("markup") or None
+    markup = _opaque(request, body, "markup")
 
     # Validate mentions *before* writing (§5.1): any target lacking READ error-marks
     # the whole submit so the author can fix and resubmit — no partial mention.
-    valid = await _validate_mentions(request, file_uid, (body or {}).get("mentions") or [],
-                                     ident.tenant)
+    valid = await _validate_mentions(request, file_uid, _mentions(body), ident.tenant)
 
     comment = await run_in_threadpool(partial(
         store.add_comment, ident.tenant, thread_id, author=ident.user,
@@ -391,7 +403,8 @@ async def redact_comment(comment_id: str, request: Request, body: dict = Body(de
     retained forever in ``redactions``. Recorded in the audit log — hidden from
     peers, never from governance."""
     store = _s(request, "store")
-    reason = ((body or {}).get("reason") or "").strip()
+    reason = validation.text((body or {}).get("reason"), "reason",
+                             max_chars=request.app.state.config.max_redaction_reason_chars)
     masked = await run_in_threadpool(partial(
         store.redact_comment, ident.tenant, comment_id, redacted_by=ident.user, reason=reason))
     if masked is None:

@@ -72,6 +72,10 @@ def build_app(config: Config | None = None, *, token_store: TokenStore | None = 
     config = config or Config()
     audit.configure(config.audit_log_file)
     app = FastAPI(title="discussion", version=__version__)
+    # A 422 that can always be serialised: the default handler echoed NaN /
+    # surrogates / deep input back and turned the 422 into a 500 (BUG-D6).
+    from .validation import install_validation_handler
+    install_validation_handler(app)
 
     # Capture the caller's IP into a request-scoped contextvar so per-user core
     # calls forward it (core audit source_addr). Trusted-proxy aware (§3): honors
