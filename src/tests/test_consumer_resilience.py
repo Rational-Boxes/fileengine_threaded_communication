@@ -46,6 +46,14 @@ class Boom:
     def ack(self, ids):
         pass
 
+    # The retry path (decision 6) re-reads the pending list and claims idle
+    # entries; this double has none of either.
+    def read_pending(self, *a, **k):
+        return []
+
+    def claim_stale(self, *a, **k):
+        return []
+
     def reset(self):
         self.resets += 1
 

@@ -20,6 +20,7 @@ values already set in the environment), mirroring CSAI / the FileEngine MCP
 server. ``FILEENGINE_*`` names are shared with the core / bridges / mcp / CSAI;
 service-specific knobs use the ``DISC_*`` prefix.
 """
+import logging
 import os
 
 
@@ -69,11 +70,44 @@ def _bool(key: str, default: bool = False) -> bool:
     return default if v is None else v.strip().lower() in ("1", "true", "yes", "on")
 
 
+class ConfigError(ValueError):
+    """A configuration value this service refuses to start with. The message
+    names the key and the value; it is logged at CRITICAL before raising."""
+
+
+_log = logging.getLogger("discussion.config")
+
+# This service's own keys. A non-numeric value for one of them is REFUSED
+# (decision 4/6 follow-up, 2026-12-30), never quietly replaced by the default.
+# The shared FILEENGINE_* keys keep their historical parse (other services read
+# them too; this is not the place to change their contract).
+_OWN_PREFIXES = ("DISC_", "DISCUSSION_")
+
+
+def _refuse(msg: str) -> None:
+    _log.critical("refusing to start: %s", msg)
+    raise ConfigError(msg)
+
+
 def _int(key: str, default: int) -> int:
+    raw = os.environ.get(key)
+    if raw is None or not raw.strip():
+        return default          # unset (or set empty): the documented default
     try:
-        return int(_env(key, str(default)))
+        return int(raw)
     except ValueError:
+        if key.startswith(_OWN_PREFIXES):
+            _refuse(f"{key}={raw!r} is not an integer")
         return default
+
+
+def _positive(key: str, default: int) -> int:
+    """A count/interval that must be >= 1. An out-of-range or non-numeric value
+    refuses startup, naming the key and value."""
+    v = _int(key, default)
+    if v < 1:
+        _refuse(f"{key}={os.environ.get(key)!r} is out of range (must be >= 1)")
+    return v
 
 
 class Config:
@@ -157,12 +191,27 @@ class Config:
         # nothing. The tenant list is explicit because this service has no
         # authoritative view of the tenant set, and guessing wrong in the quiet
         # direction would leave erasures unacknowledged with nothing saying so.
-        self.erasure_sweep_interval_s = int(_env("DISCUSSION_ERASURE_SWEEP_INTERVAL_S", "60"))
+        self.erasure_sweep_interval_s = _int("DISCUSSION_ERASURE_SWEEP_INTERVAL_S", 60)
         self.erasure_sweep_tenants = _env("DISCUSSION_ERASURE_SWEEP_TENANTS", "")
 
         self.events_stream = _env("FILEENGINE_EVENTS_STREAM", "fileengine:events")
         self.events_group = _env("DISC_EVENTS_GROUP", "discussion")
         self.emits_stream = _env("DISC_EMITS_STREAM", "discussion:events")
+        # Consumer retry (decision 6, 2026-12-30; mirrors audit_service A6). An
+        # event whose handling fails stays in the group's pending list; the
+        # consumer re-reads its own list ('0') at start and after any failed
+        # cycle, and every DISC_CLAIM_INTERVAL_S claims entries ANY consumer of
+        # the group left idle for DISC_CLAIM_MIN_IDLE_MS. An event whose own
+        # handling keeps failing while the database answers is diverted, after
+        # DISC_MAX_HANDLE_ATTEMPTS, to DISC_DEAD_LETTER_STREAM -- never trimmed by
+        # this service, never dropped. An outage counts no attempts. A value below 1,
+        # or one that is not an integer, refuses startup.
+        self.max_handle_attempts = _positive("DISC_MAX_HANDLE_ATTEMPTS", 5)
+        self.claim_min_idle_ms = _positive("DISC_CLAIM_MIN_IDLE_MS", 300000)
+        self.claim_interval_s = _positive("DISC_CLAIM_INTERVAL_S", 60)
+        self.events_read_count = _positive("DISC_EVENTS_READ_COUNT", 64)
+        self.dead_letter_stream = _env("DISC_DEAD_LETTER_STREAM",
+                                       f"{self.events_stream}:dead:{self.events_group}")
 
         # --- Comment indexing / embeddings (M3) — dimension fixes the schema ---
         self.embedding_dimension = _int("DISC_EMBEDDING_DIMENSION", 1024)
@@ -180,6 +229,16 @@ class Config:
 
         # --- Guardrails ---
         self.max_comment_chars = _int("DISC_MAX_COMMENT_CHARS", 10000)
+        # anchor / markup are opaque JSON for the viewers, but they are stored
+        # and served back to every reader of the file, so they are bounded
+        # (BUG-D8): a ~300-deep markup was stored and then 500'd every later
+        # listing of that file's threads. 128 levels is far beyond any real
+        # anchor (a BCF viewpoint is ~6 deep) and well short of the ~300 where
+        # serving one failed; bytes are generous because a 3D anchor may carry an
+        # inline PNG snapshot (largest on dev 2026-12-30: ~50 KB).
+        self.max_json_depth = _int("DISC_MAX_JSON_DEPTH", 128)
+        self.max_anchor_bytes = _int("DISC_MAX_ANCHOR_BYTES", 8 * 1024 * 1024)
+        self.max_redaction_reason_chars = _int("DISC_MAX_REDACTION_REASON_CHARS", 1000)
         self.max_results = _int("DISC_MAX_RESULTS", 100)
 
         # --- Real-time (§10h) + presence, live channel (M4) ---

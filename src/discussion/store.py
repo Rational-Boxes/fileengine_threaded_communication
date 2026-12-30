@@ -29,8 +29,9 @@ from typing import Optional
 
 from psycopg.types.json import Jsonb
 
-from .config import Config
+from .config import Config, _int
 from .db import connect_for_tenant
+from .validation import readable_json
 
 
 def _uid() -> str:
@@ -41,9 +42,22 @@ def _val(v):
     return v.isoformat() if isinstance(v, _dt.datetime) else v
 
 
+# The opaque JSONB columns. A row stored before the write bound existed can be
+# deep enough that serving it 500s the whole listing (BUG-D8); readable_json
+# masks such a value to None on the way out and leaves the row alone.
+_OPAQUE_JSON = frozenset({"anchor", "markup"})
+_STORED_JSON_MAX_DEPTH = max(1, _int("DISC_MAX_JSON_DEPTH", 128))
+
+
+def _col(k, v):
+    if k in _OPAQUE_JSON:
+        return readable_json(v, k, max_depth=_STORED_JSON_MAX_DEPTH)
+    return _val(v)
+
+
 def _rows(cur) -> list[dict]:
     cols = [c[0] for c in cur.description]
-    return [{k: _val(v) for k, v in zip(cols, row)} for row in cur.fetchall()]
+    return [{k: _col(k, v) for k, v in zip(cols, row)} for row in cur.fetchall()]
 
 
 def _one(cur) -> Optional[dict]:
@@ -51,7 +65,7 @@ def _one(cur) -> Optional[dict]:
     if row is None:
         return None
     cols = [c[0] for c in cur.description]
-    return {k: _val(v) for k, v in zip(cols, row)}
+    return {k: _col(k, v) for k, v in zip(cols, row)}
 
 
 _THREAD_COLS = ("id, file_uid, version, title, status, resolved_by, resolved_version, "

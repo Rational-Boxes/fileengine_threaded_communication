@@ -104,6 +104,10 @@ class AuthMiddleware:
             return await self.app(scope, receive, send)
         headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
         tenant = extract_tenant(headers, headers.get("host", ""), self.config.tenant)
+        if not tenant:     # an X-Tenant that is not a tenant name: refused, never passed on
+            from starlette.responses import JSONResponse
+            return await JSONResponse({"error": "invalid X-Tenant"}, status_code=400)(
+                scope, receive, send)
         bridge = getattr(self, "_bridge", None)
         identity = resolve_identity(headers.get("authorization", ""), tenant, self.config,
                                     self.store, bridge)
