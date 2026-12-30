@@ -36,6 +36,7 @@ from . import __version__
 from .config import Config
 from .deps import identity
 from .ldap_auth import Identity, authenticate
+from .tenant_access import valid_tenant_name
 
 log = logging.getLogger("discussion.api")
 
@@ -104,7 +105,13 @@ async def readyz(request: Request) -> JSONResponse:
 @router.post("/auth/token")
 async def auth_token(request: Request, body: dict = Body(...)) -> JSONResponse:
     config: Config = request.app.state.config
-    tenant = (request.headers.get("x-tenant") or config.tenant).strip()
+    # Decision 1: an explicit X-Tenant must be a tenant name ([a-z0-9_]+ after
+    # lower-casing) or it is a 400, never passed through. (Reserved names keep
+    # their handling here: they are valid names that hold no membership.)
+    explicit = (request.headers.get("x-tenant") or "").strip(" \t")
+    tenant = valid_tenant_name(explicit) if explicit else config.tenant
+    if not tenant:
+        return JSONResponse({"detail": "invalid X-Tenant"}, status_code=400)
     username = (body or {}).get("username", "")
     password = (body or {}).get("password", "")
     # Authenticate FOR the requested tenant: a bind proves who you are, holding a

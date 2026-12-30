@@ -31,6 +31,7 @@ from fastapi.concurrency import run_in_threadpool
 
 from . import audit
 from .http_auth import extract_tenant, resolve_identity
+from .tenant_access import valid_tenant_name
 from .live import Connection
 
 log = logging.getLogger("discussion.live_api")
@@ -54,8 +55,16 @@ async def live(websocket: WebSocket, file_uid: str) -> None:
     token = websocket.query_params.get("token")
     if not auth and token:
         auth = "Bearer " + token
-    tenant = websocket.query_params.get("tenant") or extract_tenant(
-        headers, headers.get("host", ""), config.tenant)
+    # ``?tenant=`` (a browser cannot set headers on a WebSocket) obeys the same
+    # tenant-name rule as X-Tenant (decision 1): unusable -> refused, never passed on.
+    raw_tenant = websocket.query_params.get("tenant")
+    tenant = (valid_tenant_name(raw_tenant) if raw_tenant
+              else extract_tenant(headers, headers.get("host", ""), config.tenant))
+    if not tenant:
+        await websocket.accept()
+        await websocket.send_json({"type": "error", "error": "invalid tenant"})
+        await websocket.close(code=4400)
+        return
 
     ident = await run_in_threadpool(
         resolve_identity, auth, tenant, config, app.state.token_store,

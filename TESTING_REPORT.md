@@ -187,11 +187,8 @@ is stopped, and no test here dials LDAP.
 
 ### Still open
 
-* The event consumer still reads only `>` and never re-reads its pending list.
-  An event in flight when the process dies is never handled. The stream is
-  fail-open by design, and erasures have the sweeper as their guarantee path, so
-  this was not changed (it was not in scope). It is the same class as audit_service
-  BUG-A6; if it matters, use folder_actions' `read_pending`/`claim_stale`.
+* (Resolved by decision 6, below: the event consumer now re-reads its pending
+  list, claims idle entries and dead-letters poison.)
 * `to_plaintext` still runs on the event loop. It is now about 1 ms for a
   max-size comment, so this no longer matters.
 * `schema_name` still has no 63-byte cap (unchanged; valid tenant ids cannot
@@ -199,9 +196,55 @@ is stopped, and no test here dials LDAP.
 
 ### Decisions needed
 
-* **The default for `DISC_MAX_ANCHOR_BYTES` (8 MiB).** The user asked for a size
-  limit but no number is documented. Options: (a) keep 8 MiB, which is generous
-  and safe for inline snapshots; (b) about 1 MiB, which assumes snapshots stay
-  small; (c) strip `viewpoint.snapshot` server-side, since `snapshot_rendition_uid`
-  exists and the snapshot may already live as a rendition. Recommendation: (a)
-  now, then measure the production maximum and tighten.
+None open. The `DISC_MAX_ANCHOR_BYTES` default was settled by decision 5 (below).
+
+## Resolved by decision (2026-12-30)
+
+| item | decision | fix |
+|---|---|---|
+| default for `DISC_MAX_ANCHOR_BYTES` | 5: keep 8 MiB | no change (the production measurement in the deploy notes above still applies) |
+| event consumer reads only `>`, acks a failed event, never re-reads its pending list (was "Still open") | 6: consumers retry; ack only after handling; poison to a dead-letter stream after N attempts with a CRITICAL log; never dropped. Mirrors audit_service's fix/hardening-findings consumer with `DISC_*` keys | `consumer.EventConsumer.process` (new; `run_forever` now calls it): re-reads its own pending list (`XREADGROUP ... 0`) at start and after any failed cycle, `XAUTOCLAIM`s entries idle for `DISC_CLAIM_MIN_IDLE_MS` every `DISC_CLAIM_INTERVAL_S`, and acks an entry only after `handle()` returned. A failure while the database answers (`_db_healthy`: a fresh connection's `SELECT 1`) counts an attempt; after `DISC_MAX_HANDLE_ATTEMPTS` the entry is copied raw to `DISC_DEAD_LETTER_STREAM` (default `<FILEENGINE_EVENTS_STREAM>:dead:<DISC_EVENTS_GROUP>`) with source id, attempts and reason, then acked, with a CRITICAL `DISCUSSION EVENT NOT HANDLED` log. An outage counts nothing and stops the batch. `RedisEventSource._parse` returns `None` for poison (non-UTF-8, non-JSON, non-object, trimmed): dead-lettered at once (attempts 1), no longer acked unseen as `{}`. `RedisEventSource.read_pending` / `claim_stale` / `is_trimmed` / `dead_letter` added; `claim_stale` logs CRITICAL for entries Redis reports trimmed. `_share_notification` re-raises a failed `notifications.add` (it was logged and acked, i.e. lost). Config: `config._positive` logs a value below 1 naming key and value and uses the default |
+| tenant names from a request | 1: valid only if it fully matches `[a-z0-9_]+` after lower-casing; never passed through | `tenant_access.valid_tenant_name` (block identical to share_service's / ldap_manager's copy). `http_auth.extract_tenant`: an explicit `X-Tenant` outside the rule returns `""` (only `" \t"` trimmed), a Host label outside the rule is the default, validated before lower-casing (KELVIN SIGN); a reserved name in either place keeps its handling. `deps.identity` and `mcp_server.AuthMiddleware`: `""` is **400** `invalid X-Tenant`. `api.auth_token`: an explicit X-Tenant outside the rule is 400 (a reserved name is still passed as before). `live_api`: `?tenant=` outside the rule is an `invalid tenant` error frame and close 4400 |
+
+Other consumers in this repo: none (`consumer.py` is the only stream reader; the
+digest and erasure sweep are polls). `permissions.invalidate_*` failures are still
+logged and swallowed: the cache is in-process, so there is nothing to retry.
+
+Tests: `src/tests/test_consumer_retry.py` (new): ack only after handling; replay
+of the pending list at start and after a failed cycle; idle-entry claims; poison
+after exactly N attempts with the raw payload and a CRITICAL log; unparseable and
+trimmed payloads dead-lettered at once; an outage counts nothing and stops the
+batch; a failed dead-letter write leaves the entry pending; a failed share
+notification is retried; a fuzz over random failure plans, outages and poison
+(every entry ends acked exactly once, handled once or dead-lettered after exactly
+N attempts, nothing pending); a fuzz of out-of-range `DISC_*` retry values (refused,
+logged with key and value); and a live run against the dev Redis on a throwaway
+stream, group and dead-letter stream (`fixverify:disc:<hex>`, deleted in
+`finally`; checked empty afterwards). `src/tests/test_tenant_name_rule.py` (new):
+the rule, `extract_tenant`, `/whoami`, `/auth/token`, the live WebSocket and the
+MCP door. Updated: `test_consumer_resilience.py` (the double grew
+`read_pending`/`claim_stale`), `test_validation.py` and
+`test_product_bugs_pinned.py` (a bad payload is now `None`, poison, not `{}`), and
+the `extract_tenant` fuzz oracle in `test_fuzz_inputs.py`.
+
+Mutants: D29 re-pointed; D31-D39 (consumer retry), D40-D47 (tenant rule).
+
+### Deploy notes (decisions 1 and 6)
+
+* New optional env keys: `DISC_MAX_HANDLE_ATTEMPTS` (5), `DISC_CLAIM_MIN_IDLE_MS`
+  (300000), `DISC_CLAIM_INTERVAL_S` (60), `DISC_EVENTS_READ_COUNT` (64),
+  `DISC_DEAD_LETTER_STREAM` (`fileengine:events:dead:discussion`). Values below 1
+  are logged at ERROR and the default is used.
+* **New Redis stream** `fileengine:events:dead:discussion`. This service never trims
+  it; each entry is an event that was NOT handled and needs a human. Monitor its
+  length. If several discussion consumers run, give each a distinct consumer name.
+* On the first start after deploy the consumer re-reads its pending list: any
+  entries left un-acked in the `discussion` group (there should be none, since the
+  old code acked everything) are handled then, and entries other consumers of the
+  group left idle for 5 minutes are claimed.
+* An unusable `X-Tenant` (not `[a-z0-9_]+` after lower-casing) is now **400** on
+  the REST, MCP and `/auth/token` doors and refused on the live WebSocket; it used
+  to be passed through verbatim. A case variant now means the lower-cased tenant.
+  Check that no client sends a display name or a `<tenant>-<iface>` label as
+  X-Tenant.
+

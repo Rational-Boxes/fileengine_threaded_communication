@@ -135,6 +135,7 @@ def test_plaintext_projection_is_linear_on_unmatched_brackets():
     assert time.perf_counter() - t0 < 0.05
 
 
-def test_non_utf8_event_payload_is_dropped_not_a_read_failure():
+def test_non_utf8_event_payload_is_poison_not_a_read_failure():
+    # BUG-D9; since decision 6 a poison entry is None (dead-lettered), not {}.
     from discussion.consumer import RedisEventSource
-    assert RedisEventSource._parse({b"payload": b"\xff\xfe{"}) == {}
+    assert RedisEventSource._parse({b"payload": b"\xff\xfe{"}) is None

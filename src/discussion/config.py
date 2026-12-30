@@ -20,6 +20,7 @@ values already set in the environment), mirroring CSAI / the FileEngine MCP
 server. ``FILEENGINE_*`` names are shared with the core / bridges / mcp / CSAI;
 service-specific knobs use the ``DISC_*`` prefix.
 """
+import logging
 import os
 
 
@@ -74,6 +75,17 @@ def _int(key: str, default: int) -> int:
         return int(_env(key, str(default)))
     except ValueError:
         return default
+
+
+def _positive(key: str, default: int) -> int:
+    """A count/interval that must be >= 1. An out-of-range value is not used:
+    it is logged, naming the key and value, and the default applies."""
+    v = _int(key, default)
+    if v < 1:
+        logging.getLogger("discussion.config").error(
+            "%s=%r is out of range (must be >= 1); using %d", key, v, default)
+        return default
+    return v
 
 
 class Config:
@@ -163,6 +175,21 @@ class Config:
         self.events_stream = _env("FILEENGINE_EVENTS_STREAM", "fileengine:events")
         self.events_group = _env("DISC_EVENTS_GROUP", "discussion")
         self.emits_stream = _env("DISC_EMITS_STREAM", "discussion:events")
+        # Consumer retry (decision 6, 2026-12-30; mirrors audit_service A6). An
+        # event whose handling fails stays in the group's pending list; the
+        # consumer re-reads its own list ('0') at start and after any failed
+        # cycle, and every DISC_CLAIM_INTERVAL_S claims entries ANY consumer of
+        # the group left idle for DISC_CLAIM_MIN_IDLE_MS. An event whose own
+        # handling keeps failing while the database answers is diverted, after
+        # DISC_MAX_HANDLE_ATTEMPTS, to DISC_DEAD_LETTER_STREAM -- never trimmed by
+        # this service, never dropped. An outage counts no attempts. A value below 1
+        # is logged and the default used.
+        self.max_handle_attempts = _positive("DISC_MAX_HANDLE_ATTEMPTS", 5)
+        self.claim_min_idle_ms = _positive("DISC_CLAIM_MIN_IDLE_MS", 300000)
+        self.claim_interval_s = _positive("DISC_CLAIM_INTERVAL_S", 60)
+        self.events_read_count = _positive("DISC_EVENTS_READ_COUNT", 64)
+        self.dead_letter_stream = _env("DISC_DEAD_LETTER_STREAM",
+                                       f"{self.events_stream}:dead:{self.events_group}")
 
         # --- Comment indexing / embeddings (M3) — dimension fixes the schema ---
         self.embedding_dimension = _int("DISC_EMBEDDING_DIMENSION", 1024)

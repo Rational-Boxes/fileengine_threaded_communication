@@ -26,13 +26,30 @@ A background worker (separate process, like CSAI's ingest) that reads
 Rendition events (our own kind of output-ish churn) are ignored.
 
 At-least-once delivery via a consumer group (XREADGROUP + XACK). ``handle`` is pure
-and unit-tested; ``run_forever`` is the loop. Launch: ``discuss-consumer``.
+and unit-tested; ``process`` is one read/handle/ack cycle; ``run_forever`` is the
+loop. Launch: ``discuss-consumer``.
+
+RETRY (decision 6, 2026-12-30; the audit_service BUG-A6 fix, with DISC_* keys).
+``XREADGROUP ... >`` only returns entries never delivered to the group, so an
+un-acked event is invisible to it: before this, a failed handle() was logged and
+ACKED anyway, and an event in flight when the process died was never handled.
+Now an entry is acked only AFTER it was handled. The consumer re-reads its own
+pending list (id ``0``) at start and after every failed cycle, and periodically
+XAUTOCLAIMs entries any consumer of the group left idle. An event whose own
+handling fails while the database answers counts an attempt; after
+``DISC_MAX_HANDLE_ATTEMPTS`` it is diverted to ``DISC_DEAD_LETTER_STREAM`` with its
+raw payload and a CRITICAL log. A payload that can never be handled (not UTF-8
+JSON, not an object, trimmed from the stream) is diverted at once. A failure the
+database is to blame for counts nothing: an outage must never push good events
+into the dead-letter stream. Nothing is ever dropped; the dead-letter stream is
+never trimmed by this service.
 """
 from __future__ import annotations
 
 import json
 import logging
 import time
+from datetime import datetime, timezone
 from typing import List, Tuple
 
 from .notifications import KINDS as NOTIFY_KINDS, SYSTEM_ACTOR
@@ -210,7 +227,10 @@ class EventConsumer:
                 # working" usually means the creator can no longer read it.
                 detail_text=event.get("detail") or None)
         except Exception:
+            # Re-raised (decision 6): the entry stays pending and is retried,
+            # rather than acked with the notification never written.
             log.exception("failed recording share notification %s", etype)
+            raise
 
     def _invalidate(self, method: str, *args) -> None:
         fn = getattr(self.permissions, method, None)
@@ -260,6 +280,116 @@ class EventConsumer:
         tenants = [t.strip() for t in raw.split(",") if t.strip()]
         return tenants or [getattr(self.config, "default_tenant", "default") or "default"]
 
+    # ------------------------------ retry state ----------------------------
+    def _retry_state(self) -> None:
+        """Lazily, so a bare ``EventConsumer.__new__`` (the resilience tests)
+        works. Start by re-reading our own pending list: whatever was in flight
+        when this consumer last stopped is invisible to '>' reads."""
+        if not hasattr(self, "_attempts"):
+            self._attempts = {}      # msg id -> failed handles while the DB answered
+            self._replay = True
+            self._next_claim = 0.0
+            self._failed = False
+            self.handled = 0
+            self.dead_lettered = 0
+
+    def _cfg(self, name: str, default):
+        return getattr(getattr(self, "config", None), name, default)
+
+    def _db_healthy(self) -> bool:
+        """Does a FRESH database connection answer? Decides whether a failed
+        handle() is that event's fault (counts an attempt) or an outage's."""
+        probe = getattr(self, "db_probe", None)
+        if probe is not None:
+            return bool(probe())
+        config = getattr(self, "config", None)
+        if config is None:
+            return True
+        try:
+            from .db import connect
+            conn = connect(config)
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT 1")
+                    cur.fetchone()
+                return True
+            finally:
+                conn.close()
+        except Exception:  # noqa: BLE001 - any failure means "not attributable"
+            return False
+
+    def _divert(self, source, msg_id: str, reason: str, attempts: int) -> bool:
+        """Dead-letter one entry (copy raw, then ack). True when it was acked."""
+        log.critical("DISCUSSION EVENT NOT HANDLED: message %s diverted to %s after %d "
+                     "attempt(s): %s", msg_id, source.dead_letter_stream, attempts,
+                     reason[:_REASON_MAX])
+        try:
+            source.dead_letter(msg_id, reason, attempts)
+        except Exception:
+            log.exception("could not dead-letter event %s; it stays pending", msg_id)
+            self._replay = self._failed = True
+            return False
+        self._attempts.pop(msg_id, None)
+        self.dead_lettered += 1
+        return True
+
+    def _handle_entries(self, source, entries) -> int:
+        """Handle each entry; ack each one only after it was handled."""
+        limit = max(1, int(self._cfg("max_handle_attempts", 5)))
+        acked = 0
+        for msg_id, event in entries:
+            if event is None:
+                # Poison: no retry can make it handleable.
+                why = ("entry was trimmed from the stream before it was handled; payload lost"
+                       if source.is_trimmed(msg_id) else
+                       "payload is not a UTF-8 JSON object")
+                acked += self._divert(source, msg_id, why, 1)
+                continue
+            try:
+                self.handle(event)
+            except Exception as e:  # noqa: BLE001 - counted, retried, then diverted
+                if not self._db_healthy():
+                    log.exception("discussion consumer: database unavailable; %s stays "
+                                  "pending (no attempt counted)", msg_id)
+                    self._replay = self._failed = True
+                    break
+                n = self._attempts[msg_id] = self._attempts.get(msg_id, 0) + 1
+                log.exception("failed handling event %s (attempt %d/%d)", msg_id, n, limit)
+                if n >= limit:
+                    acked += self._divert(source, msg_id, f"handling failed {n} times: {e!r}", n)
+                else:
+                    self._replay = self._failed = True
+                continue
+            source.ack([msg_id])
+            self._attempts.pop(msg_id, None)
+            self.handled += 1
+            acked += 1
+        return acked
+
+    def process(self, source) -> int:
+        """One cycle: our pending list first when owed, then idle claims, then
+        new entries. Returns the number of entries acked."""
+        self._retry_state()
+        self._failed = False
+        count = int(self._cfg("events_read_count", 64))
+        if self._replay:
+            pending = source.read_pending(count)
+            if pending:
+                return self._handle_entries(source, pending)
+            self._replay = False
+        now = time.monotonic()
+        if now >= self._next_claim:
+            self._next_claim = now + max(1, int(self._cfg("claim_interval_s", 60)))
+            try:
+                claimed = source.claim_stale(int(self._cfg("claim_min_idle_ms", 300000)), count)
+            except Exception:
+                log.exception("discussion consumer could not claim idle pending entries")
+                claimed = []
+            if claimed:
+                log.warning("discussion consumer claimed %d idle pending entr(ies)", len(claimed))
+                return self._handle_entries(source, claimed)
+        return self._handle_entries(source, source.read(count))
+
     # ------------------------------ run loop -------------------------------
     def run_forever(self, source) -> None:
         source.ensure_group()
@@ -269,6 +399,7 @@ class EventConsumer:
         # place — silently. In a thread rather than folded into the loop below,
         # which blocks on a read for seconds at a time.
         self._start_erasure_sweeper()
+        self._retry_state()
         while True:
             # The whole CYCLE is guarded, not just handle(). Only the per-event
             # work used to be, so anything raised by source.read() or ack() — a
@@ -277,22 +408,32 @@ class EventConsumer:
             # clean stop, so the failure showed up as a container quietly
             # restarting every few minutes rather than as an error anyone chased.
             try:
-                for msg_id, event in source.read():
-                    try:
-                        self.handle(event)
-                    except Exception:
-                        log.exception("failed handling event %s", msg_id)
-                    source.ack([msg_id])
+                self.process(source)
             except KeyboardInterrupt:  # pragma: no cover - operator stop
                 log.info("discussion consumer stopping")
                 return
             except Exception:
                 # Back off before retrying: if Redis is genuinely down, an
-                # unthrottled loop would spin on failed connections.
+                # unthrottled loop would spin on failed connections. Whatever
+                # was in flight is still pending: re-read it next cycle.
                 log.exception("discussion consumer cycle failed; retrying in %ss",
                               CYCLE_BACKOFF_S)
                 source.reset()
+                self._replay = True
                 time.sleep(CYCLE_BACKOFF_S)
+                continue
+            if self._failed:
+                # A pending-list replay does not block; without this a failing
+                # handler or a database outage would spin.
+                time.sleep(CYCLE_BACKOFF_S)
+
+
+#: A dead-letter reason is a diagnostic, not a record: keep it bounded.
+_REASON_MAX = 500
+
+
+def _decode(v) -> str:
+    return v.decode("utf-8", "replace") if isinstance(v, (bytes, bytearray)) else str(v)
 
 
 #: Socket read timeout. Deliberately well above the 5s block used by read(), so a
@@ -312,7 +453,13 @@ class RedisEventSource:
         self.stream = config.events_stream
         self.group = config.events_group
         self.consumer = consumer_name
+        self.dead_letter_stream = getattr(config, "dead_letter_stream", None) \
+            or f"{self.stream}:dead:{self.group}"
         self._redis = None
+        # Raw fields of the entries handed out by the LAST read, so an entry
+        # diverted to the dead-letter stream carries its exact original bytes.
+        # Replaced on every read: bounded by the read count.
+        self._raw: dict = {}
 
     def _client(self):
         if self._redis is None:
@@ -338,28 +485,37 @@ class RedisEventSource:
                 raise
 
     @staticmethod
-    def _parse(fields) -> dict:
-        """The decoded ``payload``, or ``{}`` for one that cannot be decoded.
+    def _parse(fields):
+        """The decoded ``payload`` (a dict), or ``None`` for POISON: an entry
+        that no retry can make handleable.
 
-        Never raises (BUG-D9): this runs inside ``read()``, so a single
-        non-UTF-8 payload used to fail the whole read batch, leaving up to 64
-        events un-acked and never re-read. ``{}`` is a no-op for ``handle`` and
-        the entry is acked like any other. A trimmed entry (fields nil) and a
-        non-object payload are treated the same way."""
+        Never raises (BUG-D9): this runs inside ``read()``, so a single non-UTF-8
+        payload used to fail the whole read batch. A non-UTF-8, non-JSON or
+        non-object payload, and a trimmed entry (fields nil), are poison; the
+        consumer dead-letters them (decision 6) instead of acking them unseen."""
         if not fields:
-            return {}
+            return None
         raw = fields.get(b"payload") or fields.get("payload")
         try:
             if isinstance(raw, (bytes, bytearray)):
                 raw = raw.decode("utf-8")
-            event = json.loads(raw) if raw else {}
+            event = json.loads(raw) if raw else None
         except (ValueError, TypeError, RecursionError):
-            log.warning("dropping an event whose payload is not UTF-8 JSON")
-            return {}
+            log.warning("an event payload is not UTF-8 JSON; it will be dead-lettered")
+            return None
         if not isinstance(event, dict):
-            log.warning("dropping an event whose payload is not a JSON object")
-            return {}
+            log.warning("an event payload is not a JSON object; it will be dead-lettered")
+            return None
         return event
+
+    def _collect(self, messages) -> List[Entry]:
+        self._raw = {}
+        out: List[Entry] = []
+        for msg_id, fields in messages or []:
+            mid = _decode(msg_id)
+            self._raw[mid] = fields
+            out.append((mid, self._parse(fields)))
+        return out
 
     def read(self, count: int = 64, block_ms: int = 5000) -> List[Entry]:
         import redis
@@ -372,12 +528,51 @@ class RedisEventSource:
             # read means "no events", not a failure. Returning an empty batch is
             # what the poll loop already does with an idle stream.
             return []
-        out: List[Entry] = []
-        for _stream, messages in resp or []:
-            for msg_id, fields in messages:
-                mid = msg_id.decode("utf-8") if isinstance(msg_id, bytes) else msg_id
-                out.append((mid, self._parse(fields)))
-        return out
+        return self._collect([m for _stream, msgs in resp or [] for m in msgs])
+
+    def read_pending(self, count: int = 64) -> List[Entry]:
+        """This consumer's delivered-but-un-acked entries (its PEL), oldest first."""
+        resp = self._client().xreadgroup(self.group, self.consumer, {self.stream: "0"},
+                                         count=count)
+        return self._collect([m for _stream, msgs in resp or [] for m in msgs])
+
+    def claim_stale(self, min_idle_ms: int, count: int = 64) -> List[Entry]:
+        """Entries any consumer of the group has left un-acked for at least
+        ``min_idle_ms``, now claimed by (and pending on) this consumer."""
+        resp = self._client().xautoclaim(self.stream, self.group, self.consumer,
+                                         min_idle_time=int(min_idle_ms), start_id="0-0",
+                                         count=count)
+        if resp and len(resp) > 2 and resp[2]:
+            # Redis 7 drops entries trimmed from the stream out of the PEL itself
+            # and names them here. Nothing can be recovered; say so loudly.
+            log.critical("DISCUSSION EVENTS LOST: %d pending entr(ies) were trimmed from %s "
+                         "before they were handled: %s", len(resp[2]), self.stream,
+                         [_decode(i) for i in resp[2]][:20])
+        return self._collect(resp[1] if resp and len(resp) > 1 else [])
+
+    def is_trimmed(self, msg_id: str) -> bool:
+        """A pending entry whose body is gone from the stream (fields nil)."""
+        return msg_id in self._raw and not self._raw[msg_id]
+
+    def dead_letter(self, msg_id: str, reason: str, attempts: int) -> None:
+        """Copy the entry, raw, to the dead-letter stream, THEN ack it.
+
+        Not atomic: a crash between the two re-delivers the entry and it is
+        diverted twice (same ``source_id``), which is the safe direction."""
+        fields = self._raw.get(msg_id) or {}
+        payload = fields.get(b"payload") or fields.get("payload") or b""
+        self._client().xadd(self.dead_letter_stream, {
+            "payload": payload,
+            "source_stream": self.stream,
+            "source_id": msg_id,
+            "group": self.group,
+            "consumer": self.consumer,
+            "attempts": str(int(attempts)),
+            "reason": reason[:_REASON_MAX],
+            "diverted_at": datetime.now(timezone.utc).isoformat(),
+        })
+        self.ack([msg_id])
+        self._raw.pop(msg_id, None)
 
     def ack(self, msg_ids: List[str]) -> None:
         if msg_ids:
@@ -424,7 +619,8 @@ def main() -> None:
                              permissions=Permissions(config),
                              notifications=NotificationStore(config),
                              core=core)
-    log.info("discussion consumer — stream=%s group=%s", config.events_stream, config.events_group)
+    log.info("discussion consumer — stream=%s group=%s dead-letter=%s", config.events_stream,
+             config.events_group, config.dead_letter_stream)
     consumer.run_forever(RedisEventSource(config))
 
 

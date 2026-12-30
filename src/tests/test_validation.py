@@ -144,9 +144,10 @@ def test_a_stored_over_deep_anchor_is_served_as_null_not_a_500():
 @pytest.mark.parametrize("fields", [{b"payload": b"\xff\xfe{"}, None, {},
                                     {b"payload": b"[1, 2]"}, {b"payload": b"5"},
                                     {b"payload": b"[" * 100_000}])
-def test_a_bad_event_payload_is_one_dropped_entry(fields):
-    """BUG-D9 and its neighbours: never raise inside read()."""
-    assert RedisEventSource._parse(fields) == {}
+def test_a_bad_event_payload_is_one_poison_entry(fields):
+    """BUG-D9 and its neighbours: never raise inside read(). Since decision 6 a
+    poison entry is None, which the consumer dead-letters (never drops)."""
+    assert RedisEventSource._parse(fields) is None
 
 
 def test_a_bad_event_does_not_take_its_read_batch_with_it():
@@ -159,4 +160,5 @@ def test_a_bad_event_does_not_take_its_read_batch_with_it():
     src._redis = _R()
     got = src.read()
     assert [m for m, _e in got] == ["1-0", "2-0", "3-0"]
-    assert got[1][1] == {"type": "file.created"} and got[0][1] == {} and got[2][1] == {}
+    assert got[1][1] == {"type": "file.created"} and got[0][1] is None and got[2][1] is None
+    assert src.is_trimmed("3-0") and not src.is_trimmed("1-0")

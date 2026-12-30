@@ -421,10 +421,16 @@ def test_fuzz_extract_tenant_never_returns_a_reserved_label(monkeypatch):
         msg = fz.where(salt, i, (hdr, host))
         t = extract_tenant(headers, host, "default")
         assert t == "default" or t.strip().lower() not in reserved, msg
-        if hdr and hdr.strip() and hdr.strip().lower() not in reserved:
-            assert t == hdr.strip(), msg
+        explicit = (hdr or "").strip(" \t")
+        if explicit and explicit.lower() not in reserved:
+            # Decision 1: an explicit name is the tenant-name rule's answer --
+            # lower-cased when it fully matches [a-z0-9_]+, else "" (a 400).
+            want = explicit.lower() if (explicit.isascii()
+                                        and re.fullmatch(r"[a-z0-9_]+", explicit.lower())) else ""
+            assert t == want, msg
         elif t != "default":
-            assert t == t.lower() and "-" not in t and "." not in t, msg
+            # A Host label is the default or a valid tenant name, never anything else.
+            assert re.fullmatch(r"[a-z0-9_]+", t), msg
 
 
 def test_fuzz_decode_basic_never_raises():
