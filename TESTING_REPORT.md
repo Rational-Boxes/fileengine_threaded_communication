@@ -272,9 +272,12 @@ Every process that builds a `Config` (API, consumer, MCP, digest) refuses alike.
 Tests (`test_consumer_retry.py`): an out-of-range/non-numeric fuzz over the four
 retry keys (0, negatives, 2**63, `1e3`, `0x10`, `1.5`, 5000 digits, Arabic-Indic
 digit, padded numbers), a per-key test that a non-numeric value refuses for every
-own numeric key found in `Config` (31 keys), and a pin that the shared keys keep
+own numeric key found in `Config` (26 keys), and a pin that the shared keys keep
 their parse. Mutants D48 (non-numeric falls back again) and D49 (out-of-range falls
 back again).
+
+Results: offline 489 passed, 8 skipped; with dev Postgres + Redis 497 passed, 0
+skipped; fuzz seeds 1/7/99 at 1000: green; mutation harness **49/49 killed**.
 
 ### Deploy note
 
