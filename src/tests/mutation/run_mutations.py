@@ -173,6 +173,13 @@ CASES = [
          [T + "test_consumer_retry.py"], "a failed share notification is swallowed and acked"),
     Case("D39", "src/discussion/config.py", "    if v < 1:\n", "    if v < 0:\n",
          [T + "test_consumer_retry.py"], "retry config 0 accepted (0 attempts / busy claim loop)"),
+    Case("D48", "src/discussion/config.py", '            _refuse(f"{key}={raw!r} is not an integer")\n',
+         "            pass\n", [T + "test_consumer_retry.py"],
+         "a non-numeric DISC_* value silently falls back to the default"),
+    Case("D49", "src/discussion/config.py",
+         '        _refuse(f"{key}={os.environ.get(key)!r} is out of range (must be >= 1)")\n',
+         "        return default\n", [T + "test_consumer_retry.py"],
+         "an out-of-range retry value silently falls back to the default"),
     # --- decision 1 (2026-12-30): tenant name rule -----------------------------
     Case("D40", SRC + "http_auth.py", "        return valid_tenant_name(explicit)\n", "        return explicit\n",
          [T + "test_tenant_name_rule.py"], "an unusable X-Tenant is passed through"),

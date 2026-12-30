@@ -347,27 +347,68 @@ def test_fuzz_every_entry_is_handled_or_dead_lettered_never_dropped():
     ("DISC_CLAIM_INTERVAL_S", "claim_interval_s", 60),
     ("DISC_EVENTS_READ_COUNT", "events_read_count", 64),
 ])
-def test_fuzz_out_of_range_retry_config_is_refused_and_logged(monkeypatch, caplog, key, attr, default):
+def test_fuzz_out_of_range_retry_config_refuses_startup(monkeypatch, caplog, key, attr, default):
+    """Follow-up to decision 6: an out-of-range or non-numeric value REFUSES
+    startup (ConfigError, logged CRITICAL naming key and value); it never falls
+    back to the default. Unset or empty means the default."""
     r = rng("retry_cfg_" + attr)
-    for i in range(min(60, iterations())):
-        raw = r.choice(["0", "-1", "-0", str(-(2 ** 63)), "1", "2", "7", "abc", "", "1e3",
+    for i in range(min(80, iterations())):
+        raw = r.choice(["0", "-1", "-0", str(-(2 ** 63)), "1", "2", "7", "abc", "", " ", "1e3",
+                        "0x10", "1.5", "٣", "9" * 5000, " 12 ",
                         str(r.randint(-10 ** 6, 10 ** 6))])
         monkeypatch.setenv(key, raw)
         caplog.clear()
-        with caplog.at_level(logging.ERROR, logger="discussion.config"):
-            v = getattr(config_mod.Config(), attr)
         ctx = where("retry_cfg_" + attr, i, raw)
         try:
-            n = int(raw)
+            n = int(raw) if raw.strip() else default
         except ValueError:
             n = None
-        if n is not None and n >= 1:
-            assert v == n, ctx
-        else:
-            assert v == default, ctx
-        if n is not None and n < 1:
-            assert any(key in rec.getMessage() and repr(n) in rec.getMessage()
-                       for rec in caplog.records), ctx
+        with caplog.at_level(logging.CRITICAL, logger="discussion.config"):
+            if n is not None and n >= 1:
+                assert getattr(config_mod.Config(), attr) == n, ctx
+                continue
+            with pytest.raises(config_mod.ConfigError) as ei:
+                config_mod.Config()
+        assert key in str(ei.value) and repr(raw) in str(ei.value), ctx
+        assert any(key in rec.getMessage() and repr(raw) in rec.getMessage()
+                   for rec in caplog.records if rec.levelno == logging.CRITICAL), ctx
+
+
+def _own_int_keys():
+    import inspect
+    src = inspect.getsource(config_mod.Config)
+    return sorted(set(__import__("re").findall(r'_(?:int|positive)\("((?:DISC_|DISCUSSION_)[A-Z0-9_]+)"', src)))
+
+
+def test_every_own_numeric_key_is_found():
+    keys = _own_int_keys()
+    assert "DISC_MAX_RESULTS" in keys and "DISCUSSION_ERASURE_SWEEP_INTERVAL_S" in keys
+    assert len(keys) >= 25
+
+
+@pytest.mark.parametrize("key", _own_int_keys())
+def test_a_non_numeric_disc_key_refuses_startup(monkeypatch, caplog, key):
+    r = rng("own_int_" + key)
+    for raw in ["abc", "1.5", "0x10", "٣", "5k", r.choice(["NaN", "inf", "1_0_", "- 1"])]:
+        try:
+            int(raw)
+            continue            # e.g. "1_0_" is not, "٣" is: skip what int() accepts
+        except ValueError:
+            pass
+        monkeypatch.setenv(key, raw)
+        caplog.clear()
+        with caplog.at_level(logging.CRITICAL, logger="discussion.config"):
+            with pytest.raises(config_mod.ConfigError) as ei:
+                config_mod.Config()
+        assert f"{key}={raw!r}" in str(ei.value)
+        assert any(key in rec.getMessage() for rec in caplog.records)
+    monkeypatch.setenv(key, "")
+    config_mod.Config()          # empty = unset = the default
+
+
+def test_shared_fileengine_keys_keep_their_parse(monkeypatch):
+    monkeypatch.setenv("FILEENGINE_REDIS_PORT", "abc")
+    assert config_mod.Config().redis_port == 6379
 
 
 def test_the_dead_letter_stream_defaults_per_group(monkeypatch):

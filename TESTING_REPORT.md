@@ -239,8 +239,8 @@ FUZZ_ITERATIONS=1000, seeds 1, 7 and 99: 27 passed each. Mutation harness:
 
 * New optional env keys: `DISC_MAX_HANDLE_ATTEMPTS` (5), `DISC_CLAIM_MIN_IDLE_MS`
   (300000), `DISC_CLAIM_INTERVAL_S` (60), `DISC_EVENTS_READ_COUNT` (64),
-  `DISC_DEAD_LETTER_STREAM` (`fileengine:events:dead:discussion`). Values below 1
-  are logged at ERROR and the default is used.
+  `DISC_DEAD_LETTER_STREAM` (`fileengine:events:dead:discussion`). A value below 1
+  or a non-numeric value **refuses startup** (see the follow-up below).
 * **New Redis stream** `fileengine:events:dead:discussion`. This service never trims
   it; each entry is an event that was NOT handled and needs a human. Monitor its
   length. If several discussion consumers run, give each a distinct consumer name.
@@ -254,3 +254,32 @@ FUZZ_ITERATIONS=1000, seeds 1, 7 and 99: 27 passed each. Mutation harness:
   Check that no client sends a display name or a `<tenant>-<iface>` label as
   X-Tenant.
 
+
+## Follow-up (2026-12-30): numeric DISC_* keys refuse a bad value
+
+Approved after decision 6. `config._int` now REFUSES startup (`ConfigError`,
+logged CRITICAL as `refusing to start: <KEY>='<value>' is not an integer`) for a
+non-numeric value of ANY of this service's own numeric keys (`DISC_*`, plus
+`DISCUSSION_ERASURE_SWEEP_INTERVAL_S`, which used a bare `int()` and crashed with an
+unlabelled ValueError). It used to fall back to the default silently.
+`config._positive` refuses `DISC_MAX_HANDLE_ATTEMPTS`, `DISC_CLAIM_MIN_IDLE_MS`,
+`DISC_CLAIM_INTERVAL_S` and `DISC_EVENTS_READ_COUNT` below 1 (it used to log and use
+the default). Unset or set-empty still means the default. The shared
+`FILEENGINE_*` numeric keys (`FILEENGINE_REDIS_PORT`, `FILEENGINE_REDIS_DB`) keep
+their old parse: other services read them, so their contract is not changed here.
+Every process that builds a `Config` (API, consumer, MCP, digest) refuses alike.
+
+Tests (`test_consumer_retry.py`): an out-of-range/non-numeric fuzz over the four
+retry keys (0, negatives, 2**63, `1e3`, `0x10`, `1.5`, 5000 digits, Arabic-Indic
+digit, padded numbers), a per-key test that a non-numeric value refuses for every
+own numeric key found in `Config` (31 keys), and a pin that the shared keys keep
+their parse. Mutants D48 (non-numeric falls back again) and D49 (out-of-range falls
+back again).
+
+### Deploy note
+
+* **Check production env before deploying:** any `DISC_*` or
+  `DISCUSSION_ERASURE_SWEEP_INTERVAL_S` value that is not an integer (a typo, `5s`,
+  `1e3`, a quoted number with stray characters) now stops the API, consumer, MCP
+  and digest processes at start with a CRITICAL log naming the key and value,
+  where it used to be replaced silently by the default.

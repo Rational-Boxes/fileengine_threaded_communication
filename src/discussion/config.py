@@ -70,21 +70,43 @@ def _bool(key: str, default: bool = False) -> bool:
     return default if v is None else v.strip().lower() in ("1", "true", "yes", "on")
 
 
+class ConfigError(ValueError):
+    """A configuration value this service refuses to start with. The message
+    names the key and the value; it is logged at CRITICAL before raising."""
+
+
+_log = logging.getLogger("discussion.config")
+
+# This service's own keys. A non-numeric value for one of them is REFUSED
+# (decision 4/6 follow-up, 2026-12-30), never quietly replaced by the default.
+# The shared FILEENGINE_* keys keep their historical parse (other services read
+# them too; this is not the place to change their contract).
+_OWN_PREFIXES = ("DISC_", "DISCUSSION_")
+
+
+def _refuse(msg: str) -> None:
+    _log.critical("refusing to start: %s", msg)
+    raise ConfigError(msg)
+
+
 def _int(key: str, default: int) -> int:
+    raw = os.environ.get(key)
+    if raw is None or not raw.strip():
+        return default          # unset (or set empty): the documented default
     try:
-        return int(_env(key, str(default)))
+        return int(raw)
     except ValueError:
+        if key.startswith(_OWN_PREFIXES):
+            _refuse(f"{key}={raw!r} is not an integer")
         return default
 
 
 def _positive(key: str, default: int) -> int:
-    """A count/interval that must be >= 1. An out-of-range value is not used:
-    it is logged, naming the key and value, and the default applies."""
+    """A count/interval that must be >= 1. An out-of-range or non-numeric value
+    refuses startup, naming the key and value."""
     v = _int(key, default)
     if v < 1:
-        logging.getLogger("discussion.config").error(
-            "%s=%r is out of range (must be >= 1); using %d", key, v, default)
-        return default
+        _refuse(f"{key}={os.environ.get(key)!r} is out of range (must be >= 1)")
     return v
 
 
@@ -169,7 +191,7 @@ class Config:
         # nothing. The tenant list is explicit because this service has no
         # authoritative view of the tenant set, and guessing wrong in the quiet
         # direction would leave erasures unacknowledged with nothing saying so.
-        self.erasure_sweep_interval_s = int(_env("DISCUSSION_ERASURE_SWEEP_INTERVAL_S", "60"))
+        self.erasure_sweep_interval_s = _int("DISCUSSION_ERASURE_SWEEP_INTERVAL_S", 60)
         self.erasure_sweep_tenants = _env("DISCUSSION_ERASURE_SWEEP_TENANTS", "")
 
         self.events_stream = _env("FILEENGINE_EVENTS_STREAM", "fileengine:events")
@@ -182,8 +204,8 @@ class Config:
         # the group left idle for DISC_CLAIM_MIN_IDLE_MS. An event whose own
         # handling keeps failing while the database answers is diverted, after
         # DISC_MAX_HANDLE_ATTEMPTS, to DISC_DEAD_LETTER_STREAM -- never trimmed by
-        # this service, never dropped. An outage counts no attempts. A value below 1
-        # is logged and the default used.
+        # this service, never dropped. An outage counts no attempts. A value below 1,
+        # or one that is not an integer, refuses startup.
         self.max_handle_attempts = _positive("DISC_MAX_HANDLE_ATTEMPTS", 5)
         self.claim_min_idle_ms = _positive("DISC_CLAIM_MIN_IDLE_MS", 300000)
         self.claim_interval_s = _positive("DISC_CLAIM_INTERVAL_S", 60)
