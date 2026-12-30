@@ -81,10 +81,11 @@ def test_a_member_dn_is_a_filter_value():
 def test_the_sign_in_name_is_escaped(monkeypatch):
     mod = importlib.import_module("discussion.ldap_auth")
     seen = _patch(monkeypatch, mod)
-    try:
-        mod._authenticate_against("ldap://x", _cfg(), HOSTILE, "pw", "default")
-    except Exception:
-        pass          # not found: whatever the module reports, it must not match
+    # Not found is an unauthenticated identity, not an exception. This used to be
+    # wrapped in `except Exception: pass`, which would also have swallowed a
+    # crash before or inside the search (and any assertion error raised there).
+    ident = mod._authenticate_against("ldap://x", _cfg(), HOSTILE, "pw", "default")
+    assert ident.authenticated is False, "a hostile name must not sign anyone in"
     _assert_escaped(seen)
 
 
